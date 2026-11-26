@@ -1,0 +1,85 @@
+# Makefile for Go Lambda Web Functions. Include it from a project Makefile:
+#
+#   override FUNCTION_NAME=my-function
+#   override LAMBDA_BINARY_BUCKET=lambda-web-src-buceket
+#   override LAMBDA_CONF_BUCKET=lambda-config-bucket
+#
+#   export CGO_ENABLED=0
+#
+#   include $(HOME)/projects/lambdaweb/Makefile.web
+#
+# The Go binary should serve with github.com/psanford/lambdaweb.
+
+LAMBDAWEB_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
+
+FUNCTION_NAME=
+# must be bootstrap, index.js execs it by name
+BIN=bootstrap
+
+# LAMBDA_BINARY_BUCKET=
+# LAMBDA_CONF_BUCKET=
+
+GIT_SHA:=$(shell git rev-list -1 HEAD 2>/dev/null)
+DEPLOY_ID:=$(shell date -u +%Y%m%dT%H%M%SZ)
+S3_KEY=$(FUNCTION_NAME)/web/$(DEPLOY_ID)/$(FUNCTION_NAME).zip
+
+GOBUILD_TAGS=-tags netgo,sqlite_omit_load_extension,fts5
+
+# -s Omit the symbol table and debug information.
+# -w Omit the DWARF symbol table.
+GOBUILD_LDFLAGS=-ldflags="-s -w -extldflags=-static -X main.buildSha=$(GIT_SHA) -X main.buildEpoch=$(shell date +%s)"
+
+STATIC_RESOURCES=
+BIN_STATIC_RESOURCES=
+GOSRC=$(wildcard *.go) $(wildcard **/*.go)
+GOMOD=$(wildcard go.mod) $(wildcard go.sum)
+
+$(BIN): $(GOSRC) $(GOMOD) $(BIN_STATIC_RESOURCES)
+	CC= CXX=	go test -v ./...
+	GOARCH=arm64 go build $(GOBUILD_LDFLAGS) $(GOBUILD_TAGS) -o $(BIN)
+
+$(BIN).zip: $(BIN) $(STATIC_RESOURCES) $(LAMBDAWEB_DIR)index.js
+	rm -f $@
+	zip -r $@ $(BIN) $(STATIC_RESOURCES)
+	zip -j $@ $(LAMBDAWEB_DIR)index.js
+
+.PHONY: test
+test: $(GOSRC) $(GOMOD)
+	go test -v ./...
+
+.PHONY: run
+run:
+	go run .
+
+# Revisions are immutable and there is no update-function-code. Terraform
+# owns the config (role, env vars, timeouts) and creates the first revision
+# from a dummy zip. To deploy code we copy the serviceConfig from the
+# newest Active revision into a new revision pointing at our zip. The
+# endpoint follows the latest revision, so traffic shifts on its own.
+.PHONY: upload
+upload: $(BIN).zip
+	aws s3 cp $(BIN).zip "s3://$(LAMBDA_BINARY_BUCKET)/$(S3_KEY)"
+	rm $(BIN).zip
+	BASE=$$(aws lambda-web list-web-function-revisions --function-name $(FUNCTION_NAME) \
+		--filters name=state,values=Active \
+		--query 'sort_by(revisions, &createdAt)[-1].revisionId' --output text) && \
+	INPUT=$$(aws lambda-web get-web-function-revision --function-name $(FUNCTION_NAME) --revision-id $$BASE \
+		--query "{description: '$(DEPLOY_ID) $(GIT_SHA)', serviceConfig: serviceConfig, buildConfig: {runtimeConfig: buildConfig.runtimeConfig, codeConfig: {s3Object: {bucket: '$(LAMBDA_BINARY_BUCKET)', key: '$(S3_KEY)'}}}}" \
+		--output json) && \
+	REV=$$(aws lambda-web create-web-function-revision --function-name $(FUNCTION_NAME) \
+		--cli-input-json "$$INPUT" --query revisionId --output text) && \
+	echo "created revision $$REV from $$BASE" && \
+	aws lambda-web wait web-function-revision-active --function-name $(FUNCTION_NAME) --revision-id $$REV && \
+	echo "revision $$REV active"
+
+.PHONY: upload_config
+upload_config: $(BIN).toml
+	aws s3 cp $^ "s3://$(LAMBDA_CONF_BUCKET)/$(FUNCTION_NAME)/$(FUNCTION_NAME).toml"
+
+.PHONY: tail_logs
+tail_logs:
+	cw tail /aws/lambda/web/$(FUNCTION_NAME).local -t -b 5m
+
+.PHONY: clean
+clean:
+	rm -rf $(BIN) $(BIN).zip
